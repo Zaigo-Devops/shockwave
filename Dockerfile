@@ -1,5 +1,5 @@
 # Use an official Python runtime as a parent image
-FROM python:3.10.2
+FROM python:3.10-slim-bookworm
 
 # Set the working directory to /app
 WORKDIR /app
@@ -9,8 +9,8 @@ COPY . /app
 
 # Wkhtmltopdf for generating default image
 RUN apt-get update \
-    && apt-get -y install libpq-dev gcc \
-    && apt-get -y install wkhtmltopdf
+    && apt-get install -y --no-install-recommends libpq-dev gcc wkhtmltopdf \
+    && rm -rf /var/lib/apt/lists/*
 
 # Install any needed packages specified in requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt

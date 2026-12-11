@@ -8,6 +8,7 @@ from datetime import datetime
 import pytz
 import stripe
 from django.contrib.auth.models import User
+from django.db import transaction
 from django.db.models import Subquery, OuterRef, Max, Min, Q
 from ecdsa import SigningKey, NIST256p
 
@@ -1847,150 +1848,118 @@ def offline_session_sessiondata_save(request):
             return Response({"error": str(e)}, status.HTTP_400_BAD_REQUEST)
 
 
+def _stripe_signup(user, customer_id):
+    rows = Subscription.objects.filter(user_id=user, stripe_customer_id=customer_id)
+    known_ids = set(rows.exclude(stripe_subscription_id=None)
+                    .values_list('stripe_subscription_id', flat=True))
+    active_ids = set(rows.filter(status=ACTIVE, app_subscribed=True)
+                     .values_list('stripe_subscription_id', flat=True))
+    pending = rows.filter(status=INACTIVE, stripe_subscription_id=None,
+                          stripe_price_id__isnull=False).exclude(stripe_price_id='')
+
+    # Check all pages, including subscriptions missing from the local database.
+    incomplete = None
+    used_prices = set()
+    for remote in stripe.Subscription.list(customer=customer_id, status='all',
+                                           limit=100).auto_paging_iter():
+        price = remote['items']['data'][0]['price']
+        used_prices.add(price.id)
+        if remote.id not in known_ids and remote.metadata.get('new_subscription') != 'true':
+            continue
+        if remote.status in ('canceled', 'incomplete_expired'):
+            active_ids.discard(remote.id)
+            continue
+        if remote.status != 'incomplete':
+            return Response({"message": "This App is already Subscribed"})
+        incomplete = remote
+
+    # Preserve existing access if Stripe did not confirm that a locally
+    # active subscription ended (for example, a legacy or missing ID).
+    if active_ids:
+        return Response({"message": "This App is already Subscribed"})
+
+    if incomplete:
+        remote = stripe.Subscription.retrieve(incomplete.id, expand=['latest_invoice.payment_intent'])
+        if remote.status != 'incomplete':
+            return Response({"message": "Subscription status changed. Please retry."},
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        price = remote['items']['data'][0]['price']
+        row = rows.filter(stripe_subscription_id=remote.id).first()
+        if row is None:
+            row = pending.filter(stripe_price_id=price.id).first()
+        if row is None:
+            row = Subscription(user_id=user, stripe_customer_id=customer_id,
+                               stripe_product_id=price.product, stripe_price_id=price.id,
+                               subscription_price=price.unit_amount / 100)
+        message = "Existing pending subscription returned"
+    else:
+        row = pending.exclude(stripe_price_id__in=used_prices).order_by('-pk').first()
+        if row is None:
+            name = f'{user.first_name}-{user.email}'
+            product = create_product(name, f'For {user.first_name},unique identifier {name} is registered for App.')
+            amount = int(app_price_update())
+            price = create_price(amount, 'usd', 'day', 30, product.id)
+            rows.create(user_id=user, stripe_customer_id=customer_id, stripe_product_id=product.id,
+                        stripe_price_id=price.id, subscription_price=amount / 100)
+            # Commit this reservation before sending a billable request. A worker
+            # losing the Stripe response must leave the same price and key for retries.
+            return None
+
+        remote = stripe.Subscription.create(
+            customer=customer_id, items=[{"price": row.stripe_price_id}],
+            payment_behavior='default_incomplete',
+            payment_settings={'save_default_payment_method': 'on_subscription',
+                              'payment_method_types': ['card']},
+            expand=['latest_invoice.payment_intent'],
+            metadata={'customer_id': customer_id, 'new_subscription': 'true'},
+            idempotency_key=f'shockwave-signup-{customer_id}-{row.pk}-{row.stripe_price_id}',
+        )
+        message = "Subscription created successfully"
+
+    intent = remote.latest_invoice.payment_intent
+    row.stripe_subscription_id = remote.id
+    row.stripe_intent_id = intent.id
+    if row.pk:
+        row.save(update_fields=['stripe_subscription_id', 'stripe_intent_id'])
+    else:
+        row.save()
+    ephemeral_key = stripe_ephemeral_key(customer_id)
+    if not ephemeral_key:
+        return Response({"message": "Unable to start checkout. Please retry."},
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE)
+    return Response({
+        "stripe_payment_intent_id": intent.id, "subscription_id": row.pk,
+        "ephemeral_key": ephemeral_key, "customer_id": customer_id,
+        "stripe_subscription_id": remote.id, "stripe_client_secret": intent.client_secret,
+        "message": message, "payment_intent_message": None,
+    })
+
+
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def subscription_payment_intent(request):
-    """
-    payment intent in stripe ,price,product create ephemeral key for stripe are created and return the value to frontend
-    and they started the payment intended successes --- webhook handled the progress.
-    Subscription  for a APP --- Recurring Payment
-    """
+    user_id = get_member_id(request)
     try:
-        if request.method == "POST":
-            user_id = get_member_id(request)
-            try:
-                user = User.objects.get(pk=user_id)
-                user_profile = UserProfile.objects.get(user_id=user_id)
-            except:
-                return Response({'msg': "User or User Profile Does Not Exists"}, status.HTTP_400_BAD_REQUEST)
-            stripe_customer_id = user_profile.stripe_customer_id
-            ephemeral_key = stripe_ephemeral_key(stripe_customer_id)
-            # print("stripe_customer_id", stripe_customer_id)
-            user_unique_indentifer = f'{user.first_name}-{user.email}'  # For product create against the user
-            # check whether app is subscribed or not
-            is_app_subscribed = Subscription.objects.filter(user_id=user_id,
-                                                            app_subscribed=True,
-                                                            status=1).exists()
-            if not is_app_subscribed:
-                stripe_subscription_id = None
-                stripe_intent_id = None
-                stripe_client_secret_id = None
-                if stripe_customer_id:
-                    # Reuse pending subscription if one exists (created < 24h ago, incomplete)
-                    pending = Subscription.objects.filter(
-                        user_id=user, status=INACTIVE,
-                        stripe_subscription_id__isnull=False
-                    ).order_by('-created_at').first()
-
-                    if pending:
-                        stripe_sub = None
-                        try:
-                            stripe_sub = stripe.Subscription.retrieve(
-                                pending.stripe_subscription_id,
-                                expand=['latest_invoice.payment_intent']
-                            )
-                        except Exception:
-                            pass  # stale/invalid id — fall through and create fresh
-
-                        if stripe_sub:
-                            if stripe_sub.status == 'incomplete':
-                                pi = stripe_sub.latest_invoice.payment_intent
-                                return Response({
-                                    "stripe_payment_intent_id": pi.id,
-                                    "subscription_id": pending.id,
-                                    "ephemeral_key": ephemeral_key,
-                                    "customer_id": stripe_customer_id,
-                                    "stripe_subscription_id": stripe_sub.id,
-                                    "stripe_client_secret": pi.client_secret,
-                                    "message": "Existing pending subscription returned",
-                                }, status=status.HTTP_200_OK)
-                            elif stripe_sub.status in ('active', 'trialing', 'past_due'):
-                                # Paid but webhook hasn't synced yet — heal DB, block duplicate
-                                # pending.status = ACTIVE
-                                # pending.app_subscribed = True
-                                # pending.save()
-                                return Response({"message": "This App is already Subscribed"},
-                                                status=status.HTTP_200_OK)
-
-                    
-                    stripe_product_id = create_product(product_name=user_unique_indentifer,
-                                                       description=f'For {user.first_name},unique identifier {user_unique_indentifer} is '
-                                                                   f'registered for App.')['id']
-                    app_price = app_price_update()
-                    stripe_product_price_id = \
-                        create_price(amount=app_price, currency='usd', interval='day', interval_count=30,
-                                     product_id=stripe_product_id)['id']
-                    exception_message = None
-                    try:
-                        # stripe_intent = stripe.PaymentIntent.create(
-                        #     amount=app_price,
-                        #     currency="usd",
-                        #     # confirm=True,
-                        #     setup_future_usage="off_session",
-                        #     description="Payment intent created from backend service for the customer",
-                        #     # automatic_payment_methods={"enabled": True},
-                        #     capture_method="automatic",
-                        #     confirmation_method="automatic",
-                        #     customer=stripe_customer_id
-                        # )
-                        # stripe_intent_id = stripe_intent['id']
-                        # stripe_client_secret_id = stripe_intent['client_secret']
-                        # # print("stripe payment intent", stripe_intent)
-                        stripe_subscription = stripe.Subscription.create(
-                            customer=stripe_customer_id,
-                            items=[{"price": stripe_product_price_id}],
-                            payment_behavior='default_incomplete',
-                            payment_settings={'save_default_payment_method': 'on_subscription',
-                                               'payment_method_types': ['card']
-                                              },
-                            expand=['latest_invoice.payment_intent'],
-                            # coupon=user_card_details['coupon'],
-                            metadata={
-                                "customer_id": stripe_customer_id,
-                                'new_subscription': 'true'
-                            }
-                        )
-                        stripe_client_secret_id = stripe_subscription['latest_invoice']['payment_intent']['client_secret']
-                        stripe_intent_id = stripe_subscription['latest_invoice']['payment_intent']['id']
-                        stripe_subscription_id = stripe_subscription['id']
-
-                    except Exception as e:
-                        exception_message = str(e)
-                    # if user_profile.stripe_ephemeral_key:
-                    #     ephemeral_key = user_profile.stripe_ephemeral_key
-                    # else:
-                    #     ephemeral_key = stripe_ephemeral_key(stripe_customer_id)
-                    subscription = Subscription.objects.create(status=INACTIVE, user_id=user,
-                                                               app_subscribed=False,
-                                                               stripe_subscription_id=stripe_subscription_id,
-                                                               stripe_customer_id=stripe_customer_id,
-                                                               stripe_price_id=stripe_product_price_id,
-                                                               stripe_product_id=stripe_product_id,
-                                                               stripe_intent_id=stripe_intent_id,
-                                                               subscription_price=app_price_update(
-                                                                   actual_price=True),
-                                                               # start_date=start_date,
-                                                               # end_date=end_date
-                                                               )
-
-                    return Response({"stripe_payment_intent_id": stripe_intent_id,
-                                    "subscription_id": subscription.id,
-                                     "ephemeral_key": ephemeral_key,
-                                     "customer_id": stripe_customer_id,
-                                     "stripe_subscription_id": stripe_subscription_id,
-                                     "stripe_client_secret": stripe_client_secret_id,
-                                     "message": "Subscription created successfully",
-                                     "payment_intent_message": exception_message}, status=status.HTTP_200_OK)
-                return Response({"message": "Please provide valid data"}, status=status.HTTP_204_NO_CONTENT)
-            else:
-                return Response({"message": "This App is already Subscribed"}, status=status.HTTP_200_OK)
-    except Exception as e:
-        error_msg = str(e)
-        split_error_msg = str(e).split(":")
-        if len(split_error_msg) > 1:
-            error_msg = split_error_msg[1].strip()
-        return Response({"status": "failure", "error": error_msg, "message": error_msg},
-                        status=status.HTTP_400_BAD_REQUEST)
+        # A new attempt needs one transaction to reserve the price and another
+        # to create the subscription. Both recheck Stripe under the same lock.
+        for _ in range(2):
+            with transaction.atomic():
+                profile = UserProfile.objects.select_for_update().get(user_id=user_id)
+                active = Subscription.objects.filter(user_id=user_id, status=ACTIVE, app_subscribed=True)
+                if active.filter(Q(stripe_subscription_id__isnull=True) |
+                                 ~Q(stripe_customer_id=profile.stripe_customer_id)).exists():
+                    return Response({"message": "This App is already Subscribed"})
+                if not profile.stripe_customer_id:
+                    return Response({"message": "Please provide valid data"}, status=status.HTTP_204_NO_CONTENT)
+                result = _stripe_signup(profile.user_id, profile.stripe_customer_id)
+                if result is not None:
+                    return result
+    except UserProfile.DoesNotExist:
+        return Response({'msg': "User or User Profile Does Not Exists"}, status=status.HTTP_400_BAD_REQUEST)
+    except stripe.error.StripeError:
+        pass
+    return Response({"message": "Unable to confirm subscription status. Please retry."},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
 
 # @api_view(['POST'])

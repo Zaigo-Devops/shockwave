@@ -9,7 +9,7 @@ COPY . /app
 
 # Wkhtmltopdf for generating default image
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libpq-dev gcc wkhtmltopdf \
+    && apt-get install -y --no-install-recommends libpq-dev default-libmysqlclient-dev gcc wkhtmltopdf \
     && rm -rf /var/lib/apt/lists/*
 
 # Install any needed packages specified in requirements.txt
